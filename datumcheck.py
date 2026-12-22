@@ -17,11 +17,18 @@ acres of a parcel that moved that far.
     python datumcheck.py --from EPSG:2237 --to EPSG:2883 --point 500000 1500000
     python datumcheck.py --from EPSG:2237 --to EPSG:2883 --control truth.csv
     python datumcheck.py --from EPSG:2237 --to EPSG:2883 --emit-control pts.csv
+    python datumcheck.py --from EPSG:26760 --to EPSG:2238 --arcpy --point 500000 500000
 
 With no --point, --control or --emit-control the probe is the centre of both
 areas of use, moved inside the area of the most accurate operation PROJ lists
 for the pair. It can still lie offshore. A ballpark offset there exits 2 and
 asks for --point. A probe outside the area of use of the source CRS exits 2.
+
+--arcpy asks arcpy instead of PROJ, and needs ArcGIS Pro's Python. A
+geometry's projectAs applies no datum shift when the call names no
+transformation, and nothing warns. The check projects each point with the
+transformation --transform names, or with none, and says how far that lands
+from each transformation arcpy lists first.
 
 The check writes no file. --emit-control prints to standard output, so a host
 that has the grids can hand the truth to a host that has not. Two things write
@@ -84,6 +91,11 @@ MIN_PROJ = (9, 2)
 # Used only where the operation holds an optional grid, which PROJ skips
 # without a warning when the file is missing.
 UNMOVED_DEGREES = 1e-9
+
+# With --arcpy: a point that a transformation moves less than this many feet
+# did not move, and how many of the listed transformations are compared.
+UNMOVED_FEET = 0.001
+ARCPY_COMPARED = 5
 
 # =============================================================================
 # End of CONFIGURATION.
@@ -891,6 +903,124 @@ def run_check(args, out):
     return code
 
 
+# --------------------------------------------------------------------- arcpy
+
+def _import_arcpy():
+    """Import arcpy only for --arcpy. It ships with ArcGIS Pro alone."""
+    try:
+        import arcpy
+    except (ImportError, RuntimeError) as exc:
+        raise RuntimeError("arcpy could not be imported (%s). Run this with "
+                           "ArcGIS Pro's Python, signed in or licensed."
+                           % exc)
+    return arcpy
+
+
+def arcpy_crs(arcpy, text):
+    """The arcpy SpatialReference of EPSG:2238, ESRI:102659 or a bare WKID."""
+    match = re.match(r"(?i)(?:(?:EPSG|ESRI):)?(\d+)\Z", text.strip())
+    if not match:
+        raise ValueError("--arcpy needs a WKID such as EPSG:2238, got %s"
+                         % ascii_text(text))
+    try:
+        return arcpy.SpatialReference(int(match.group(1)))
+    except RuntimeError:
+        raise ValueError("arcpy does not know the WKID %s" % match.group(1))
+
+
+def arcpy_project(arcpy, src, dst, point, name):
+    """A point through projectAs with the transformation name, or with none."""
+    geometry = arcpy.PointGeometry(arcpy.Point(*point), src)
+    moved = (geometry.projectAs(dst, name) if name
+             else geometry.projectAs(dst)).firstPoint
+    if moved is None or not finite_pair(moved.X, moved.Y):
+        raise ValueError("arcpy could not project the point %r, %r" % point)
+    return moved.X, moved.Y
+
+
+def arcpy_offset_ft(arcpy, dst, expected, got):
+    """The (dx, dy) between two target coordinates, in US survey feet."""
+    if dst.type == "Geographic":
+        start, end = (arcpy.PointGeometry(arcpy.Point(*p), dst)
+                      for p in (expected, got))
+        angle, metres = start.angleAndDistanceTo(end, "GEODESIC")
+        feet = metres_to_ftus(metres)
+        return (feet * math.sin(math.radians(angle)),
+                feet * math.cos(math.radians(angle)))
+    return tuple(metres_to_ftus((g - e) * dst.metersPerUnit)
+                 for e, g in zip(expected, got))
+
+
+def run_arcpy(args, out):
+    """The check with --arcpy. Returns the exit code; writes to out."""
+    arcpy = _import_arcpy()
+    # projectAs reads this setting, and a job's own setting is not known here.
+    arcpy.env.geographicTransformations = None
+    src, dst = arcpy_crs(arcpy, args.src), arcpy_crs(arcpy, args.dst)
+    control = parse_rows(read_text(args.control), CONTROL_COLUMNS) \
+        if args.control is not None else []
+    points = collect_points(
+        [check_point(x, y) for x, y in args.point or []], control, [])
+    xs, ys = zip(*points)
+    listed = list(arcpy.ListTransformations(src, dst, arcpy.Extent(
+        min(xs), min(ys), max(xs), max(ys), spatial_reference=src)))
+
+    def through(name):
+        return [arcpy_project(arcpy, src, dst, p, name) for p in points]
+
+    def apart(ours, theirs):
+        return [miss_ft(*arcpy_offset_ft(arcpy, dst, a, b))
+                for a, b in zip(ours, theirs)]
+
+    plain = through(None)
+    try:
+        used = through(args.transform) if args.transform else plain
+    except ValueError:
+        raise ValueError(
+            "arcpy did not project with the transformation %s. For this pair "
+            "it lists: %s" % (ascii_text(args.transform), ascii_text(
+                ", ".join(listed[:ARCPY_COMPARED]) or "none")))
+    null = bool(listed) and min(apart(used, plain)) < UNMOVED_FEET
+    code = EXIT_NULL if null else EXIT_OK
+    report = [report_header(args.src, args.dst) + "  (arcpy projectAs)",
+              "%s  %d point(s), %s" % (
+                  NULL_SHIFT if null else OK, len(points),
+                  "with %s" % ascii_text(args.transform) if args.transform
+                  else "with no transformation named")]
+    if listed:
+        report.append("  arcpy lists %d transformation(s). Farthest that a "
+                      "point lands from the result above:" % len(listed))
+        for name in listed[:ARCPY_COMPARED]:
+            try:
+                far = "%10.2f ftUS" % max(apart(used, through(name)))
+            except ValueError:
+                far = "   not usable at these points"
+            report.append("  %s  %s" % (far, ascii_text(name)))
+        if args.transform:
+            report.append("  %10.2f ftUS  no transformation"
+                          % max(apart(used, plain)))
+    else:
+        report.append("  arcpy lists no transformation: both sides use one "
+                      "datum, or arcpy knows none for this pair")
+    if control:
+        for number, row in enumerate(control, 1):
+            if dst.type == "Geographic" and not valid_lonlat(*row[2:]):
+                raise ValueError("control row %d: the target values must be "
+                                 "a longitude and a latitude in degrees"
+                                 % number)
+        summary = summarize_misses(
+            [arcpy_offset_ft(arcpy, dst, row[2:], got)
+             for row, got in zip(control, used[-len(control):])],
+            args.parcel_acres)
+        report.append(control_line(summary))
+        code = control_gate(code, summary, args.max_miss)
+    report.append("RESULT: %s (exit %d)" % (
+        {EXIT_OK: "no null shift found", EXIT_NULL: NULL_SHIFT,
+         EXIT_MISS: CONTROL_MISS}[code], code))
+    out.write("\n".join(report) + "\n")
+    return code
+
+
 # ----------------------------------------------------------------------- CLI
 
 def _parse(argv):
@@ -898,7 +1028,8 @@ def _parse(argv):
         prog="datumcheck.py",
         description="Exit non-zero when PROJ moves data with a null-shift "
                     "operation. Reports the error in US survey feet and acres.",
-        epilog="The check writes no file. Needs pyproj.",
+        epilog="The check writes no file. Needs pyproj, or arcpy with "
+               "--arcpy.",
         allow_abbrev=False,
     )
     ap.add_argument("--from", dest="src", metavar="CRS",
@@ -925,6 +1056,13 @@ def _parse(argv):
                     help="with --control, exit 4 when the worst miss is "
                          "more than this many US survey feet and nothing "
                          "worse was found. Default: report, never gate")
+    ap.add_argument("--arcpy", action="store_true",
+                    help="check arcpy's projectAs instead of PROJ. Needs "
+                         "ArcGIS Pro's Python, WKIDs, and --point or "
+                         "--control")
+    ap.add_argument("--transform", metavar="NAME",
+                    help="with --arcpy, the transformation your script "
+                         "names. Default: none, as in projectAs(sr)")
     ap.add_argument("--self-test", dest="self_test", action="store_true",
                     help="run the assertions and exit")
     return ap.parse_args(argv)
@@ -969,8 +1107,16 @@ def _run(argv):
         print("error: --max-miss needs --control and a number of feet that "
               "is zero or more.", file=sys.stderr)
         return EXIT_USAGE
+    if args.transform is not None and not args.arcpy:
+        print("error: --transform needs --arcpy.", file=sys.stderr)
+        return EXIT_USAGE
+    if args.arcpy and (args.emit_control is not None
+                       or not (args.point or args.control is not None)):
+        print("error: --arcpy needs --point or --control, and cannot be used "
+              "with --emit-control.", file=sys.stderr)
+        return EXIT_USAGE
     try:
-        return run_check(args, sys.stdout)
+        return (run_arcpy if args.arcpy else run_check)(args, sys.stdout)
     except (RuntimeError, ValueError, OSError) as exc:
         print("error: %s" % redact(exc), file=sys.stderr)
         return EXIT_ERROR
@@ -2213,6 +2359,122 @@ def _self_test(tmp, user_dir):
         sys.dont_write_bytecode = cache_before
     check(buf.getvalue() == "" and callable(imported.is_null_op),
           "importing the module runs nothing and exposes the core")
+
+    # ---- --arcpy, against a stand-in for arcpy
+    class Moved(object):
+        """A stand-in PointGeometry. Coordinates are target feet or degrees."""
+        def __init__(self, point, ref):
+            self.x, self.y, self.ref = point[0], point[1], ref
+
+        def projectAs(self, ref, name=""):
+            name = name or fake.env.geographicTransformations or ""
+            if name not in shifts:
+                raise ValueError(name)
+            dx, dy = shifts[name if name != "PART" or self.x > 50 else ""]
+            here = types.SimpleNamespace(X=self.x + dx, Y=self.y + dy)
+            return types.SimpleNamespace(
+                firstPoint=None if self.x > 1e9 else here)
+
+        def angleAndDistanceTo(self, other, method):
+            east, north = other.x - self.x, other.y - self.y
+            return (math.degrees(math.atan2(east, north)),
+                    math.hypot(east, north) * 100000.0)
+
+    def reference(wkid):
+        if wkid == 9:
+            raise RuntimeError("unknown")
+        return types.SimpleNamespace(
+            wkid=wkid, metersPerUnit=METRES_PER_FTUS,
+            type="Geographic" if wkid == 4269 else "Projected")
+
+    def list_transformations(src, dst, extent):
+        boxes.append(extent)
+        return [] if src.wkid == dst.wkid else listing_of
+
+    shifts = {"": (0.0, 0.0), "GRID": (30.0, 40.0), "ZERO": (0.0, 0.0),
+              "PART": (30.0, 40.0)}
+    listing_of, boxes = ["GRID", "ZERO", "ELSEWHERE", "D", "E", "SIXTH"], []
+    fake = types.SimpleNamespace(
+        env=types.SimpleNamespace(geographicTransformations="GRID"),
+        SpatialReference=reference, Point=lambda x, y: (x, y),
+        PointGeometry=Moved, ListTransformations=list_transformations,
+        Extent=lambda *box, **ref: box)
+    pair = ["--arcpy", "--from", "EPSG:26760", "--to", "2238"]
+    here = ["--point", "10", "20"]
+    sys.modules["arcpy"] = None
+    try:
+        code, out, err = run_cli(pair + here)
+        check(code == EXIT_ERROR and "ArcGIS Pro's Python" in err,
+              "--arcpy without arcpy exits 2 and names the Python it needs")
+        sys.modules["arcpy"] = fake
+        code, out, err = run_cli(pair + here)
+        check(code == EXIT_NULL
+              and "NULL SHIFT  1 point(s), with no transformation named" in out
+              and "     50.00 ftUS  GRID\n" in out
+              and "      0.00 ftUS  ZERO\n" in out,
+              "projectAs with no transformation is a null shift, and the "
+              "report gives the feet to the one arcpy lists  "
+              "<-- pinned defect")
+        check("not usable at these points  ELSEWHERE" in out
+              and "lists 6 " in out and "SIXTH" not in out,
+              "a listed transformation that fails there is named, and only "
+              "the first five are compared")
+        code, out, err = run_cli(pair + here + ["--transform", "GRID"])
+        check(code == EXIT_OK and "OK  1 point(s), with GRID" in out
+              and "     50.00 ftUS  no transformation\n" in out,
+              "a named transformation that moves the point passes")
+        code, out, err = run_cli(pair + here + ["--transform", "ZERO"])
+        check(code == EXIT_NULL,
+              "a named transformation that moves nothing is a null shift too"
+              "  <-- pinned defect")
+        there = ["--point", "90", "20", "--transform", "PART"]
+        check(run_cli(pair + there)[0] == EXIT_OK
+              and run_cli(pair + there + here)[0] == EXIT_NULL,
+              "one point that a transformation leaves in place is enough to "
+              "fail the run  <-- pinned defect")
+        code, out, err = run_cli(pair + here + ["--transform", "TYPO"])
+        check(code == EXIT_ERROR and "it lists: GRID, ZERO" in err,
+              "a name arcpy refuses exits 2 and shows the names it lists")
+        code, out, err = run_cli(["--arcpy", "--from", "2238", "--to", "2238"]
+                                 + here)
+        check(code == EXIT_OK and "lists no transformation" in out,
+              "one datum on both sides is not a null shift")
+        truth = write("arc.csv", "sx,sy,tx,ty\n10,20,40,60\n5,90,35,133\n")
+        code, out, err = run_cli(pair + ["--control", truth, "--transform",
+                                         "GRID", "--max-miss", "2"] + here)
+        check(code == EXIT_MISS and "worst miss 3.00 ftUS" in out
+              and "mean miss 1.50" in out and boxes[-1] == (5, 20, 10, 90),
+              "control rows are scored through arcpy, and --max-miss gates "
+              "them  <-- pinned defect")
+        degrees = write("deg.csv", "sx,sy,tx,ty\n-82,29,-82,29.00001\n")
+        code, out, err = run_cli(["--arcpy", "--from", "4267", "--to", "4269",
+                                  "--control", degrees])
+        check(code == EXIT_NULL and "worst miss 3.28 ftUS" in out,
+              "a geographic target is measured on the ellipsoid, in feet")
+        code, out, err = run_cli(["--arcpy", "--from", "4267", "--to", "4269",
+                                  "--control", truth.replace("arc", "deg2")])
+        check(code == EXIT_ERROR, "a control file that is not there exits 2")
+        wrong = write("wrong.csv", "sx,sy,tx,ty\n-82,29,500000,900000\n")
+        code, out, err = run_cli(["--arcpy", "--from", "4267", "--to", "4269",
+                                  "--control", wrong])
+        check(code == EXIT_ERROR and "control row 1" in err,
+              "control values in feet for a target in degrees are refused")
+        code, out, err = run_cli(pair + ["--point", "1e12", "0"])
+        check(code == EXIT_ERROR and "could not project" in err,
+              "a point arcpy cannot project exits 2")
+        for bad in ("9", "EPSG:x", "+proj=longlat"):
+            code, out, err = run_cli(["--arcpy", "--from", bad, "--to",
+                                      "2238"] + here)
+            check(code == EXIT_ERROR and "WKID" in err,
+                  "--arcpy refuses the coordinate system %s" % bad)
+        check(run_cli(pair)[0] == EXIT_USAGE
+              and run_cli(pair + ["--emit-control", truth])[0] == EXIT_USAGE
+              and run_cli(["--from", "1", "--to", "2", "--transform",
+                           "GRID"])[0] == EXIT_USAGE,
+              "--arcpy with no point, --arcpy with --emit-control and "
+              "--transform without --arcpy are usage errors")
+    finally:
+        del sys.modules["arcpy"]
 
     seen = []
     real_body = globals()["_self_test"]

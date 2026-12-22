@@ -70,7 +70,7 @@ PASS  a host without the grids refuses to emit control values and writes nothing
 PASS  a credential in --from URL text is not echoed in the CRS error  <-- pinned defect
 ...
 --------------------------------------------------------------------
-217 assertions, 0 failed
+234 assertions, 0 failed
 ```
 
 ## What already exists
@@ -156,18 +156,21 @@ Tested on:
 
 | Host | Python | pyproj | PROJ | Self-test |
 |---|---|---|---|---|
-| Windows 11 | 3.13.2 (venv) | 3.8.0 | 9.8.1 | 217 assertions, 0 failed |
-| Windows 11 | 3.13.2 (`C:\Python313`) | 3.7.2 | 9.5.1 | 217 assertions, 0 failed |
-| Linux (Ubuntu) | 3.12.3 (venv) | 3.8.0 | 9.8.1 | 217 assertions, 0 failed |
-| Linux (Ubuntu) | 3.9.25 (venv) | 3.6.1 | 9.3.0 | 217 assertions, 0 failed |
-| Linux (Ubuntu) | 3.9.25 (venv) | 3.5.0 | 9.2.0 | 217 assertions, 0 failed |
+| Windows 11 | 3.13.17 (venv) | 3.8.0 | 9.8.1 | 234 assertions, 0 failed |
+| Windows 11 | 3.13.17 (`C:\Python313`) | 3.7.2 | 9.5.1 | 234 assertions, 0 failed |
+| Windows 11 | 3.9.25 (uv) | 3.6.1 | 9.3.0 | 234 assertions, 0 failed |
+| Linux (Debian container) | 3.12.16 | 3.8.0 | 9.8.1 | 234 assertions, 0 failed |
+| Linux (Ubuntu) | 3.9.25 (venv) | 3.5.0 | 9.2.0 | 217 assertions, 0 failed, before `--arcpy` was added |
 | Linux (Ubuntu) | 3.9.25 (venv) | 3.4.0 | 9.1.0 | refused, exit 2; the check refuses too |
 | Linux (Ubuntu) | 3.9.25 (venv) | 3.4.1 | 9.1.0 | refused, exit 2, the same as 3.4.0 |
 
 The count is the same on every host that runs the self-test, because the real PROJ part runs on
 every host with the grids hidden. The pyproj 3.4.0 row ran `--self-test` and the check
 `--from EPSG:2236 --to EPSG:6438 --point 600000 1200000`. Both exited 2 and printed that the stack
-is too old. No host has `arcpy`; the tool does not use it.
+is too old.
+
+`--arcpy` needs ArcGIS Pro's Python instead, and no pyproj. It ran on ArcGIS Pro 3.8.1. The self-test
+uses a stand-in for `arcpy`, so it runs without Pro.
 
 ## Quick start
 
@@ -198,6 +201,8 @@ python datumcheck.py --from EPSG:2236 --to EPSG:6438 --emit-control points.csv >
 | `--emit-control CSV` | none | Read points (columns `sx,sy`) and print control rows to standard output. Refuses unless this host used the best available operation (exit 0). |
 | `--max-miss FEET` | none | With `--control`, exit 4 when the worst miss is more than this many US survey feet and nothing worse was found. Without it the control result never changes the exit code. A negative, `nan` or infinite value, or a use without `--control`, exits 64. |
 | `--parcel-acres N` | `1.0` | Parcel size for the acres figure. |
+| `--arcpy` | off | Check `arcpy`'s `projectAs` instead of PROJ (see below). Needs WKIDs, and `--point` or `--control`. |
+| `--transform NAME` | none | With `--arcpy`, the transformation your script names. Without it, the check runs `projectAs(sr)` as it stands. |
 | `--self-test` | off | Run the assertions and exit. |
 
 Write a west longitude as two words: `--point -82.0 29.2`. The form `--point -82.0,29.2` is a usage
@@ -223,6 +228,43 @@ exits 1. Read the output text, or run `--self-test` as a separate step.
 
 If a probe is 1 and another is 3, the run exits 1. Code 3 is not code 1, so a gate that tests only
 for 1 passes the NAD27 fallback that lands about 15 feet off. Treat any non-zero code as a failure.
+
+## The same check for arcpy
+
+`geometry.projectAs(sr)` applies no datum shift when the call names no transformation. It raises
+nothing. Run the check with ArcGIS Pro's Python and the coordinate systems your script uses:
+
+```
+> python datumcheck.py --arcpy --from EPSG:26760 --to EPSG:2238 --point 500000 500000
+datumcheck: EPSG:26760 -> EPSG:2238  (arcpy projectAs)
+NULL SHIFT  1 point(s), with no transformation named
+  arcpy lists 25 transformation(s). Farthest that a point lands from the result above:
+       70.83 ftUS  NAD_1927_To_WGS_1984_79_CONUS + WGS_1984_(ITRF00)_To_NAD_1983
+       70.84 ftUS  NAD_1927_To_WGS_1984_79_CONUS + NAD_1983_To_WGS_1984_5
+  ...
+RESULT: NULL SHIFT (exit 1)
+```
+
+Add `--transform NAME` to check the transformation your script names. The check then exits 0 when
+that one moves every point, and the report shows how far the others land from it. It lists the first
+five transformations in the order `ListTransformations` gives for the area of your points. That order
+is Esri's, and it does not say which one your data needs. To test that, give surveyed points with
+`--control` and a limit with `--max-miss`.
+
+Only `projectAs` skips the shift. On Pro 3.8.1 the same NAD27 point, with no transformation named,
+gave these results:
+
+| Call | Result, EPSG:2238 |
+|---|---|
+| `projectAs(sr)` | 468530.52, 500016.52 (no shift) |
+| `projectAs(sr)` with `arcpy.env.geographicTransformations` set to NADCON | 468520.03, 500088.86 |
+| `arcpy.da.SearchCursor(..., spatial_reference=sr)` | 468520.03, 500088.86 |
+| `CopyFeatures` with `arcpy.env.outputCoordinateSystem` | 468520.03, 500088.86 |
+| `arcpy.management.Project` | 468521.65, 500086.79 |
+
+So two scripts that name no transformation can disagree by 2.6 feet or by 73 feet. Name one. The
+check clears `arcpy.env.geographicTransformations` first, so it does not see a value your script sets.
+Pass that name with `--transform`.
 
 ## What counts as a null shift
 
@@ -677,12 +719,11 @@ area-of-use refusal now rejects those points with exit 2.
   missing operation. A pair could exit 0 on a known-accuracy fallback while such a grid is
   missing. I searched 310 geographic CRS pairs with `TransformerGroup` and found no real case.
 - The system `python3` on the Linux host has no pyproj, so `python3 datumcheck.py --self-test` there
-  exits 2 and prints no PASS lines. The 217 assertion result needs a virtual environment with pyproj.
-- Branch coverage is 100 percent on both hosts, from `coverage run --branch datumcheck.py
-  --self-test`: 1030 statements and 190 branches on the Windows venv (coverage 7.16.1) and the same
-  1030 and 190 on Linux (coverage 7.17.0 in the `dcvenv` venv),
-  with none missed or partly covered. No line is excluded.
-  The network lines run against the loopback stub. All hosts run the same 217 assertions, because
+  exits 2 and prints no PASS lines. The 234 assertion result needs a virtual environment with pyproj.
+- Branch coverage is 100 percent on Windows, from `coverage run --branch datumcheck.py
+  --self-test`: 1169 statements and 218 branches (coverage 7.16.1), with none missed or partly
+  covered. It was not measured on Linux after `--arcpy` was added. No line is excluded.
+  The network lines run against the loopback stub. All hosts run the same 234 assertions, because
   the real PROJ part runs on every host with the grids hidden.
 
 ## Sources checked
